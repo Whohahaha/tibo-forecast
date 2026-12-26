@@ -1,5 +1,5 @@
 import type { OrcaWorkerApi } from 'orca/worker'
-import { realIo, type EngineIo } from './engine'
+import { ENGINE, realIo, type EngineIo } from './engine'
 import { TIER_NAMES } from './format'
 import { createService } from './service'
 import { statusItem } from './status-bar'
@@ -55,5 +55,6 @@ export function deactivate(): void {
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
+  orca.log('engine: ' + ENGINE)
   activateWith(orca, realIo)
 }

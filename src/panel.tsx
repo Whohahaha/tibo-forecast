@@ -235,7 +235,7 @@ function Trigger({ view, at, current }: { view: View; at: number; current: Forec
   const check = view.precheck
   return (
     <Stack gap="sm">
-      <Heading level={2}>Burnerd 触发</Heading>
+      <Heading level={2}>自动触发</Heading>
       <Text size="sm">
         {check
           ? `上次预检：${DECISIONS[check.decision] ?? check.decision}${check.decision === 'FIRED' ? `（${check.tier}）` : ''}${check.at === null ? '' : ` · ${ago(check.at, at)}`}`

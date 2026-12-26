@@ -1,5 +1,6 @@
 import { assert, mountWorker, test } from 'orca/testing'
-import { ENGINE_ARGS, type EngineIo } from './engine'
+import { existsSync } from 'node:fs'
+import { BUNDLED, ENGINE_ARGS, type EngineIo } from './engine'
 import { snapshot } from './fixtures'
 import type { ForecastState } from './protocol'
 import { statusItem } from './status-bar'
@@ -115,3 +116,5 @@ test('the status bar marks passed targets, stale and missing data', () => {
   assert.equal(statusItem(toView(snapshot('QUIET', T0)), T0).tone, 'neutral')
   assert.equal(statusItem(null, T0).text, '—')
 })
+
+test('the plugin ships its engine', () => assert.equal(existsSync(BUNDLED), true))

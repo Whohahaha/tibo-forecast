@@ -1,17 +1,24 @@
 // The only way this plugin gets data: read the precheck's latest.json, or run the installed engine
 // with --json, which changes no state. It never passes --precheck or --ack and never writes a file.
 import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 export const LATEST = join(homedir(), '.local/state/tibo-forecast/latest.json')
-/** The path the Orca automation runs, so the panel and the trigger share one engine. */
-export const ENGINE = join(homedir(), '.agents/skills/tibo-forecast/scripts/tibo_forecast.py')
+const INSTALLED = join(homedir(), '.agents/skills/tibo-forecast/scripts/tibo_forecast.py')
+export const BUNDLED = fileURLToPath(new URL('../skill/scripts/tibo_forecast.py', import.meta.url))
+/** The installed skill first: an automation runs that copy, so panel and trigger share one engine. */
+export const ENGINE = existsSync(INSTALLED) ? INSTALLED : BUNDLED
 export const PYTHON = '/usr/bin/python3'
 export const ENGINE_ARGS: readonly string[] = ['-I', '-B', ENGINE, '--json']
-const ORCA = '/Applications/Orca.app/Contents/Resources/bin/orca'
-const OPEN_ARGS: readonly string[] = ['plugin', 'open', 'local.tibo-forecast', '--panel', 'forecast', '--json']
+const ORCA =
+  ['/Applications/Orca.app/Contents/Resources/bin/orca', '/usr/local/bin/orca'].find((path) => existsSync(path)) ??
+  '/usr/bin/orca'
+/** The key Orca gives a GitHub install, then the one it gives a development folder. */
+const KEYS = ['whohahaha.tibo-forecast', 'local.tibo-forecast']
 const MAX_BYTES = 4 * 1024 * 1024
 
 export type EngineIo = {
@@ -54,7 +61,16 @@ export const realIo: EngineIo = {
     return JSON.parse(await run(PYTHON, ENGINE_ARGS, 50_000))
   },
   async openPanel() {
-    await run(ORCA, OPEN_ARGS, 15_000)
+    let failure: unknown
+    for (const key of KEYS) {
+      try {
+        await run(ORCA, ['plugin', 'open', key, '--panel', 'forecast', '--json'], 15_000)
+        return
+      } catch (error) {
+        failure = error
+      }
+    }
+    throw failure
   },
   now: () => Date.now()
 }

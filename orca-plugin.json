@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "tibo-forecast",
   "name": "Tibo Forecast",
-  "version": "0.2.1",
-  "description": "侧边栏显示 Codex 额度重置预测：等级、倒计时、来源、本机用量与触发记录。数据来自唤醒 Burnerd 的同一个 tibo-forecast 引擎。",
+  "version": "0.3.0",
+  "description": "在 Orca 里显示 Codex 额度重置预测：等级、倒计时、公开来源、本机用量与触发记录。Forecasts Codex quota resets from public sources, in Orca's sidebar and status bar.",
   "engines": {
     "orca": ">=1.4.248"
   },
@@ -45,5 +45,7 @@
       }
     ]
   },
-  "capabilities": []
+  "capabilities": [],
+  "repository": "https://github.com/Whohahaha/tibo-forecast",
+  "license": "MIT"
 }
