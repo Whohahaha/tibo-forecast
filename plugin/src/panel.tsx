@@ -2,14 +2,13 @@ import {
   atom, Badge, Box, Button, Callout, Collapsible, EmptyState, Heading, IconButton, KeyValue, Link,
   plugin, Progress, read, Row, Separator, set, Skeleton, Stack, Text, type PanelContext, type Tone
 } from 'orca'
-import { ago, countdown, percentText, reasonName, span, stamp, TIER_NAMES } from './format'
+import { ago, countdown, percentText, reasonName, span, stamp, TIER_NAMES, TIER_TONES } from './format'
 import { STALE_MS } from './model'
-import type { FiredEvent, ForecastState, Quota, Tier, TimelineItem, View } from './protocol'
+import type { FiredEvent, ForecastState, Quota, TimelineItem, View } from './protocol'
 
 const EMPTY: ForecastState = { view: null, origin: null, refreshing: true, error: null }
 const state = atom<ForecastState>(EMPTY)
 const now = atom(Date.now())
-const TIER_TONES: Record<Tier, Tone> = { S: 'danger', A: 'warning', B: 'accent', C: 'success', QUIET: 'neutral' }
 const TIMELINE_SHOWN = 4
 
 async function load(name: 'forecast.get' | 'forecast.refresh'): Promise<void> {
@@ -265,7 +264,7 @@ export default function Panel() {
     return current.refreshing ? (
       <Skeleton shape="block" lines={4} label="正在读取预测" />
     ) : (
-      <EmptyState title="暂无预测数据" description={error ?? '引擎还没有产生快照'} icon="gauge">
+      <EmptyState title="暂无预测数据" description={error ?? '引擎还没有产生快照'} icon="zap">
         <Button onPress={refresh}>重试</Button>
       </EmptyState>
     )

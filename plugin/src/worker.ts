@@ -2,11 +2,31 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { realIo, type EngineIo } from './engine'
 import { TIER_NAMES } from './format'
 import { createService } from './service'
+import { statusItem } from './status-bar'
+import type { ForecastState } from './protocol'
+
+const STATUS_MS = 30_000
+let timer: ReturnType<typeof setInterval> | undefined
 
 export function activateWith(orca: OrcaWorkerApi, io: EngineIo): void {
+  let shown = ''
+  const showStatus = async (state: ForecastState): Promise<void> => {
+    const item = statusItem(state.view, io.now())
+    const next = JSON.stringify(item)
+    if (next === shown) return
+    try {
+      await orca.host.call('statusBar.update', item)
+      shown = next
+    } catch (reason) {
+      orca.log('status bar update failed: ' + String(reason).slice(0, 200))
+    }
+  }
   const service = createService(
     io,
-    (state) => orca.panels.post('forecast.changed', state),
+    (state) => {
+      orca.panels.post('forecast.changed', state)
+      void showStatus(state)
+    },
     (message) => orca.log(message)
   )
   orca.panels.handle('forecast.get', () => service.get())
@@ -24,6 +44,14 @@ export function activateWith(orca: OrcaWorkerApi, io: EngineIo): void {
       return '无法打开面板：需要 Orca 桌面窗口，也可以从右侧栏的仪表图标打开'
     }
   })
+  const tick = () => void service.get().then(showStatus)
+  clearInterval(timer)
+  timer = setInterval(tick, STATUS_MS)
+  tick()
+}
+
+export function deactivate(): void {
+  clearInterval(timer)
 }
 
 export default function activate(orca: OrcaWorkerApi): void {

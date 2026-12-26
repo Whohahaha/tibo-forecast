@@ -2,7 +2,9 @@ import { assert, mountWorker, test } from 'orca/testing'
 import { ENGINE_ARGS, type EngineIo } from './engine'
 import { snapshot } from './fixtures'
 import type { ForecastState } from './protocol'
-import { activateWith } from './worker'
+import { statusItem } from './status-bar'
+import { toView } from './model'
+import { activateWith, deactivate } from './worker'
 
 const T0 = Date.parse('2026-12-26T17:00:00Z')
 const MIN = 60_000
@@ -11,17 +13,22 @@ async function start(io: Partial<EngineIo>) {
   const seen = { runs: 0, opened: 0, now: T0 }
   const full: EngineIo = {
     readLatest: async () => null,
-    runJson: async () => snapshot('A', seen.now),
+    // Slow enough that a request still finds the start-up run under way.
+    runJson: async () => {
+      await pause(30)
+      return snapshot('A', seen.now)
+    },
     openPanel: async () => void seen.opened++,
     now: () => seen.now,
     ...io
   }
   const run = full.runJson
   full.runJson = () => (seen.runs++, run())
-  const worker = await mountWorker({ default: (orca) => activateWith(orca, full) })
+  const worker = await mountWorker({ default: (orca) => activateWith(orca, full), deactivate })
   return { worker, seen }
 }
-const flush = () => new Promise((resolve) => setTimeout(resolve, 5))
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+const flush = () => pause(80)
 
 test('a fresh latest.json is used as is', async () => {
   const { worker, seen } = await start({ readLatest: async () => snapshot('S', T0 - 5 * MIN) })
@@ -89,4 +96,22 @@ test('commands refresh and open; the engine arguments are fixed and read-only', 
 test('opening without a desktop window explains itself', async () => {
   const { worker } = await start({ openPanel: async () => { throw new Error('serve mode') } })
   assert.match(String(await worker.command('open')), /无法打开面板/)
+})
+
+test('the status bar shows the tier and countdown', async () => {
+  const { worker } = await start({ readLatest: async () => snapshot('S', T0) })
+  await flush()
+  const [item] = worker.host.callsOf('statusBar.update') as { text: string; tone: string }[]
+  assert.equal(item.text, 'S 最晚 6 小时')
+  assert.equal(item.tone, 'danger')
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('the status bar marks passed targets, stale and missing data', () => {
+  const view = toView(snapshot('S', T0))
+  assert.equal(statusItem(view, T0 + 7 * 60 * MIN).text, 'S 待确认（过期）')
+  assert.equal(statusItem(toView(snapshot('A', T0)), T0).text, 'A 高概率')
+  assert.equal(statusItem(toView(snapshot('QUIET', T0)), T0).tone, 'neutral')
+  assert.equal(statusItem(null, T0).text, '—')
 })

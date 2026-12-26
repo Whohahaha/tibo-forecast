@@ -7,6 +7,7 @@ export const TIER_NAMES: Record<Tier, string> = {
   C: 'C 刚落地',
   QUIET: '平静'
 }
+export const TIER_TONES = { S: 'danger', A: 'warning', B: 'accent', C: 'success', QUIET: 'neutral' } as const
 const REASONS: Record<string, string> = {
   'scheduled reset': '重置已排期',
   'reset under 3 hours': '3 小时内重置',
