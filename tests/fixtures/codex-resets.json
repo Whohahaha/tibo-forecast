@@ -1,0 +1,16 @@
+{
+  "data": {
+    "latest_reset": {
+      "id": "2136595292728484104",
+      "announced_at": "2026-12-25T22:49:48.000Z",
+      "text": "Mostly propagated. Second reset landing tomorrow by 4pm PST."
+    },
+    "scheduled_reset": {
+      "id": "2136595292728484104",
+      "status": "scheduled",
+      "scheduled_for": "2026-12-27T00:00:00.000Z",
+      "source": {"url": "https://x.com/thsottiaux/status/2136595292728484104"}
+    },
+    "active_watch": null
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "platforms": [
+    {
+      "id": "codex",
+      "forecast": {
+        "latestResetAt": "2026-12-26T06:40:48.000Z",
+        "windows": [
+          {"days": 1, "hours": 24, "baseline": 0.05, "adjusted": 0.05},
+          {"days": 2, "hours": 48, "baseline": 0.16, "adjusted": 0.16}
+        ]
+      }
+    },
+    {
+      "id": "gemini",
+      "forecast": {
+        "windows": [
+          {"days": 1, "baseline": 0.1, "adjusted": 0.1},
+          {"days": 2, "baseline": 0.2, "adjusted": 0.2}
+        ]
+      }
+    },
+    {"id": "antigravity", "forecast": {"windows": null}},
+    {
+      "id": "claude",
+      "forecast": {
+        "windows": [
+          {"days": 1, "baseline": 0.15, "adjusted": 0.15},
+          {"days": 2, "baseline": 0.3, "adjusted": 0.3}
+        ]
+      }
+    }
+  ]
+}
