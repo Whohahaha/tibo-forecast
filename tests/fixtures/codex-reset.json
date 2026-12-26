@@ -12,7 +12,11 @@
     "tweet_id": "2136595292728484104",
     "summary": "Mostly propagated. Second reset landing tomorrow by 4pm PST.",
     "url": "https://x.com/thsottiaux/status/2136595292728484104",
-    "window": {"target_at": "2026-12-27T00:00:00.000Z"}
+    "window": {
+      "target_at": "2026-12-27T00:00:00.000Z",
+      "target_kind": "deadline",
+      "label": "by 4 PM PT on Dec 26"
+    }
   },
   "latest_hint": null,
   "cadence": {"accelerating": true}

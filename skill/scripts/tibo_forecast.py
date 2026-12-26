@@ -10,10 +10,12 @@ import math
 import os
 import queue
 import re
+import ssl
 import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.request
 import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
@@ -29,16 +31,21 @@ SOURCES = {
     "tiboreset": ("A", "https://tiboreset.com/api/forecast", "json"),
     "tibo-feed": ("A", "https://tiboreset.com/feed.xml", "xml"),
     "codex-resets": ("B", "https://codex-resets.com/api/v1/status", "json"),
+    "codex-resets-history": ("B", "https://codex-resets.com/api/v1/resets", "json"),
     "quotareset": ("B", "https://quotareset.net/feed.xml", "xml"),
     "whenreset": ("C", "https://whenreset.online/api/dashboard", "json"),
     "whenreset-feed": ("C", "https://whenreset.online/feeds/codex.atom", "xml"),
     "tweets": ("D", "https://raw.githubusercontent.com/zarazhangrui/follow-builders/main/feed-x.json", "json"),
-    "openai-status": ("B", "https://status.openai.com/api/v2/summary.json", "json"),
-    "openai-news": ("B", "https://openai.com/news/rss.xml", "xml"),
+    "openai-status": ("OPENAI_STATUS", "https://status.openai.com/api/v2/summary.json", "json"),
+    "openai-news": ("OPENAI_NEWS", "https://openai.com/news/rss.xml", "xml"),
 }
 
 
 def parse_time(value):
+    if isinstance(value, dt.datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=UTC)
+        return value.astimezone(UTC)
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         try:
             timestamp = float(value)
@@ -68,8 +75,8 @@ def iso(value):
 
 
 def clean_text(value, limit=280):
-    text = str(value or "")
-    text = "".join(ch for ch in text if ord(ch) >= 32 and ord(ch) != 127)
+    text = re.sub(r"[\r\n\t]+", " ", str(value or ""))
+    text = "".join(ch for ch in text if not unicodedata.category(ch).startswith("C"))
     return text[:limit]
 
 
@@ -91,12 +98,20 @@ def atomic_json(path, value):
             os.unlink(tmp)
 
 
+def _tls_context():
+    """Default verification; some Python builds (MacPorts) ship no CA list, so use the system one."""
+    context = ssl.create_default_context()
+    if not context.cert_store_stats().get("x509_ca") and os.path.exists("/etc/ssl/cert.pem"):
+        context.load_verify_locations("/etc/ssl/cert.pem")
+    return context
+
+
 def _fetch_one(item):
     key, (_, url, kind) = item
     started = time.monotonic()
     try:
         request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
-        with urllib.request.urlopen(request, timeout=10) as response:
+        with urllib.request.urlopen(request, timeout=10, context=_tls_context()) as response:
             body = response.read(MAX_BYTES + 1)
         if len(body) > MAX_BYTES:
             raise ValueError("response exceeds 5 MB")
@@ -176,6 +191,12 @@ def _validate_payload(name, data):
         scheduled = data["data"].get("scheduled_reset")
         if isinstance(scheduled, dict) and scheduled.get("source") is not None and not isinstance(scheduled["source"], dict):
             raise ValueError("scheduled_reset.source is not an object")
+    elif name == "codex-resets-history":
+        if not isinstance(data.get("data"), list) or not all(isinstance(item, dict) for item in data["data"]):
+            raise ValueError("reset history data is malformed")
+        for item in data["data"]:
+            if item.get("source") is not None and not isinstance(item["source"], dict):
+                raise ValueError("reset history source is malformed")
     elif name == "whenreset":
         if not isinstance(data["platforms"], list):
             raise ValueError("platforms is not a list")
@@ -224,14 +245,14 @@ def _atom_entries(root):
     return entries
 
 
-def _probability(value):
+def _probability(value, fraction=False):
     if not isinstance(value, (int, float)) or isinstance(value, bool):
         return None
     if not math.isfinite(value):
         return None
     if value < 0:
         return None
-    if value <= 1:
+    if fraction:
         value *= 100
     return min(100.0, float(value))
 
@@ -243,13 +264,48 @@ def _get_any(mapping, *keys):
     return None
 
 
+def _is_landed_reset(text):
+    normalized = clean_text(text).lower()
+    if re.search(r"\b(tomorrow|will reset|will land|should land|landing|lands? before|scheduled)\b", normalized):
+        return False
+    if "back to 100%" in normalized:
+        return True
+    return bool(re.search(
+        r"\b(reset landed|reset has landed|reset is done|reset done|reset is complete|"
+        r"usage limits have been reset|all propagated|done and dusted|"
+        r"put the reset in the bag)\b", normalized))
+
+
+def _incident_is_relevant(incident):
+    status = str(incident.get("status") or "").lower()
+    impact = str(incident.get("impact") or "").lower()
+    if status not in ("investigating", "identified", "monitoring", "in_progress") or impact not in (
+            "major", "critical"):
+        return False
+    text = [incident.get("name", ""), incident.get("shortlink", "")]
+    components = incident.get("components") or []
+    if isinstance(components, list):
+        text.extend(item.get("name", "") for item in components if isinstance(item, dict))
+    return bool(re.search(r"\b(codex|chatgpt)\b", clean_text(" ".join(str(item) for item in text)).lower()))
+
+
+def _is_model_launch(title):
+    # OpenAI titles use typographic hyphens, e.g. "GPT\u20116.2".
+    normalized = re.sub("[\u2010-\u2015]", "-", title.lower())
+    has_model = bool(re.search(r"\bcodex\b|\bgpt[- ]?\d|\bflagship\b", normalized))
+    launch_language = bool(re.search(
+        r"\b(new|launch(?:ed|es)?|introduc(?:e|es|ed|ing)|release(?:d|s)?|"
+        r"announc(?:e|es|ed|ing)|available|unveil(?:ed|s)?|rolls? out)\b", normalized))
+    return has_model and launch_language
+
+
 def normalize_sources(raw, now):
     statuses = {}
     parsed = {
         "families": {}, "targets": [], "resets": {}, "tweets": [],
         "recent_resets": [], "reset_talks": [], "latest_tweet": None,
         "tease": False, "gemini": None, "antigravity": None, "claude": None,
-        "signals": [], "links": [],
+        "signals": [], "links": [], "link_items": [],
     }
     decoded = {}
     for name, (family, _, kind) in SOURCES.items():
@@ -292,14 +348,22 @@ def normalize_sources(raw, now):
             parsed["resets"]["A"] = reset
             parsed["recent_resets"].append({"time": reset, "text": "Last reset reported by Codex Reset",
                                             "link": "https://codex-reset.com/timeline"})
-        target = parse_time(((official.get("window") or {}).get("target_at")))
+        window = official.get("window") or {}
+        target = parse_time(window.get("target_at"))
         score = _get_any(signal, "value")
         if score is None:
             score = _get_any((official.get("score") or {}), "value")
-        if target:
-            parsed["targets"].append({"target": target, "tweet_id": str(official.get("tweet_id") or ""),
+        tweet_id = str(official.get("tweet_id") or "")
+        link = valid_link(official.get("url"))
+        if target or base.get("mode") == "announced" or (
+                isinstance(score, (int, float)) and score >= 70):
+            parsed["targets"].append({"target": target, "tweet_id": tweet_id,
                                       "mode": base.get("mode"), "score": score,
-                                      "link": valid_link(official.get("url")), "source": "codex-reset"})
+                                      "target_kind": clean_text(window.get("target_kind"), 40),
+                                      "label": clean_text(window.get("label"), 120),
+                                      "link": link, "source": "codex-reset"})
+        if tweet_id and link:
+            parsed["link_items"].append({"tweet_id": tweet_id, "link": link})
         for key in ("latest_hint", "hint_copy"):
             if base.get(key):
                 parsed["signals"].append({"kind": "forecast_hint", "text": clean_text(base[key]),
@@ -321,15 +385,39 @@ def normalize_sources(raw, now):
     status_data = status.get("data") or {}
     scheduled = status_data.get("scheduled_reset") or {}
     scheduled_time = parse_time(_get_any(scheduled, "scheduled_for", "scheduledAt"))
-    if scheduled_time and str(scheduled.get("status", "")).lower() in ("scheduled", "announced", "active"):
-        parsed["targets"].append({"target": scheduled_time, "tweet_id": str(scheduled.get("id") or ""),
+    if str(scheduled.get("status", "")).lower() in ("scheduled", "announced", "active"):
+        tweet_id = str(scheduled.get("id") or "")
+        source_link = valid_link(((scheduled.get("source") or {}).get("url")))
+        parsed["targets"].append({"target": scheduled_time, "tweet_id": tweet_id,
                                   "mode": "announced", "score": None,
-                                  "link": valid_link(((scheduled.get("source") or {}).get("url"))),
+                                  "target_kind": clean_text(scheduled.get("target_kind"), 40),
+                                  "label": clean_text(scheduled.get("label"), 120),
+                                  "link": source_link,
                                   "source": "codex-resets"})
+        if tweet_id and source_link:
+            parsed["link_items"].append({"tweet_id": tweet_id, "link": source_link})
     watch = status_data.get("active_watch")
     if watch:
         parsed["signals"].append({"kind": "active_watch", "text": clean_text(
             _get_any(watch, "text", "summary") or "Codex reset watch active"), "link": "https://codex-resets.com/"})
+
+    history = decoded.get("codex-resets-history") or {}
+    history_rows = history.get("data") or []
+    scheduled_id = str(scheduled.get("id") or "")
+    for row in history_rows:
+        row_id = str(row.get("id") or "")
+        text = clean_text(row.get("text"))
+        reset_at = parse_time(row.get("announced_at"))
+        if row_id and reset_at and _is_landed_reset(text) and row_id != scheduled_id:
+            parsed["recent_resets"].append({
+                "id": row_id, "time": reset_at, "text": text,
+                "link": valid_link((row.get("source") or {}).get("url")),
+            })
+    landed_rows = [row for row in history_rows if row.get("id") != scheduled_id and
+                   parse_time(row.get("announced_at")) and _is_landed_reset(row.get("text"))]
+    if landed_rows:
+        latest_landed = max(landed_rows, key=lambda row: parse_time(row.get("announced_at")) or dt.datetime.min.replace(tzinfo=UTC))
+        parsed["resets"]["B"] = parse_time(latest_landed.get("announced_at"))
 
     dashboard = decoded.get("whenreset") or {}
     for platform in dashboard.get("platforms", []):
@@ -346,7 +434,7 @@ def normalize_sources(raw, now):
             for window in windows:
                 hours = window.get("hours")
                 days = window.get("days")
-                probability = _probability(_get_any(window, "adjusted", "baseline"))
+                probability = _probability(_get_any(window, "adjusted", "baseline"), fraction=True)
                 if hours == 24 or days == 1:
                     p24 = probability
                 elif hours == 48 or days == 2:
@@ -360,7 +448,7 @@ def normalize_sources(raw, now):
             p24 = p48 = None
             for window in windows:
                 days = window.get("days")
-                probability = _probability(_get_any(window, "adjusted", "baseline"))
+                probability = _probability(_get_any(window, "adjusted", "baseline"), fraction=True)
                 if days == 1:
                     p24 = probability
                 elif days == 2:
@@ -370,7 +458,7 @@ def normalize_sources(raw, now):
             status_probs = {}
             for window in forecast.get("windows") or []:
                 days = window.get("days")
-                probability = _probability(_get_any(window, "adjusted", "baseline"))
+                probability = _probability(_get_any(window, "adjusted", "baseline"), fraction=True)
                 if days == 1:
                     status_probs["p24"] = probability
                 elif days == 2:
@@ -394,9 +482,12 @@ def normalize_sources(raw, now):
                 parsed["tweets"].append(record)
                 if parsed["latest_tweet"] is None or created > parsed["latest_tweet"]["created"]:
                     parsed["latest_tweet"] = record
-                parsed["links"].append(valid_link(tweet.get("url")))
+                tweet_link = valid_link(tweet.get("url"))
+                parsed["links"].append(tweet_link)
+                if tweet_link:
+                    parsed["link_items"].append({"tweet_id": tweet_id, "link": tweet_link})
                 if match and now - created <= dt.timedelta(hours=24) and created <= now:
-                    parsed["signals"].append({"kind": "tweet", "text": text,
+                    parsed["signals"].append({"kind": "tweet", "tweet_id": tweet_id, "text": text,
                                               "link": valid_link(tweet.get("url"))})
 
     for source_name in ("tibo-feed", "whenreset-feed"):
@@ -410,6 +501,8 @@ def normalize_sources(raw, now):
             id_match = re.search(r"(?:/r/|status/)(\d{8,})", item.get("id", "") + " " + item.get("link", ""))
             tweet_id = id_match.group(1) if id_match else ""
             parsed["links"].append(valid_link(item.get("link")))
+            if tweet_id and valid_link(item.get("link")):
+                parsed["link_items"].append({"tweet_id": tweet_id, "link": valid_link(item.get("link"))})
             if source_name == "tibo-feed" and created:
                 category = "reset_talk" if "[Reset talk]" in title else "note" if "[Note]" in title else "reset"
                 is_note_keyword = category == "note" and any(word in text.lower() for word in KEYWORDS)
@@ -426,13 +519,13 @@ def normalize_sources(raw, now):
                     if parsed["latest_tweet"] is None or created > parsed["latest_tweet"]["created"]:
                         parsed["latest_tweet"] = tweet_record
                     if now - created <= dt.timedelta(hours=24) and created <= now:
-                        parsed["signals"].append({"kind": "tweet", "text": text,
+                        parsed["signals"].append({"kind": "tweet", "tweet_id": tweet_id, "text": text,
                                                   "link": valid_link(item.get("link"))})
 
     openai_status = decoded.get("openai-status") or {}
     incidents = openai_status.get("incidents") or []
     for incident in incidents[:10]:
-        if isinstance(incident, dict):
+        if isinstance(incident, dict) and _incident_is_relevant(incident):
             title = clean_text(incident.get("name", ""))
             if title:
                 parsed["signals"].append({"kind": "incident", "text": title,
@@ -441,10 +534,12 @@ def normalize_sources(raw, now):
     if news is not None:
         for item in _atom_entries(news)[:10]:
             title = clean_text(item.get("title", ""))
-            if title and any(word in title.lower() for word in ("codex", "gpt-", "chatgpt")):
+            published = parse_time(_get_any(item, "pubDate", "published", "updated"))
+            if (title and published and dt.timedelta(0) <= now - published < dt.timedelta(hours=48)
+                    and _is_model_launch(title)):
                 parsed["signals"].append({"kind": "model_news", "text": title,
                                           "link": valid_link(item.get("link"))})
-    parsed["links"] = sorted(set(link for link in parsed["links"] if link))
+    parsed["links"] = list(dict.fromkeys(link for link in parsed["links"] if link))
     return parsed, statuses
 
 
@@ -460,12 +555,12 @@ def read_local_quota(codex_dir=None):
                         files.append((os.path.getmtime(path), path))
                     except OSError:
                         continue
-    except OSError as exc:
+    except OSError:
         return None, "unable to scan local session files"
     if not files:
         return None, "no session files"
     files.sort(reverse=True)
-    quota = {}
+    best = None
     for mtime, path in files[:80]:
         try:
             with open(path, "rb") as stream:
@@ -473,7 +568,6 @@ def read_local_quota(codex_dir=None):
                 end = stream.tell()
                 stream.seek(max(0, end - 2 * 1024 * 1024))
                 tail = stream.read().decode("utf-8", "replace")
-            file_quota = {}
             for line in reversed(tail.splitlines()):
                 try:
                     record = json.loads(line)
@@ -486,31 +580,55 @@ def read_local_quota(codex_dir=None):
                     limits = info.get("rate_limits")
                 if limits is None and isinstance(record, dict):
                     limits = record.get("rate_limits")
-                if not isinstance(limits, dict):
+                if not isinstance(limits, dict) or limits.get("limit_id") != "codex":
                     continue
-                stamp = parse_time(_get_any(record, "timestamp", "created_at")) or dt.datetime.fromtimestamp(mtime, UTC)
-                for key, label in (("primary", "5h"), ("secondary", "7d")):
-                    row = limits.get(key)
-                    if not isinstance(row, dict):
-                        continue
-                    used = row.get("used_percent")
-                    reset = parse_time(row.get("resets_at"))
-                    if isinstance(used, (int, float)) and 0 <= used <= 100:
-                        file_quota.setdefault(label, {"used_percent": float(used),
-                                                      "resets_at": reset, "observed": stamp})
-            for label, value in file_quota.items():
-                quota.setdefault(label, value)
-            if len(quota) == 2:
-                return quota, None
+                stamp = parse_time(_get_any(record, "timestamp", "created_at"))
+                primary = limits.get("primary")
+                secondary = limits.get("secondary")
+                if not stamp or not isinstance(primary, dict) or not isinstance(secondary, dict):
+                    continue
+                used5 = primary.get("used_percent")
+                used7 = secondary.get("used_percent")
+                if (not isinstance(used5, (int, float)) or not math.isfinite(used5) or
+                        not 0 <= used5 <= 100 or not isinstance(used7, (int, float)) or
+                        not math.isfinite(used7) or not 0 <= used7 <= 100):
+                    continue
+                if best is None or stamp > best["observed"]:
+                    best = {
+                        "observed": stamp,
+                        "5h": {"used_percent": float(used5), "resets_at": parse_time(primary.get("resets_at"))},
+                        "7d": {"used_percent": float(used7), "resets_at": parse_time(secondary.get("resets_at"))},
+                    }
         except OSError:
             continue
-    return (quota or None), None
+    return best, None if best else "no codex quota record"
 
 
 def default_state():
-    return {"version": 1, "resets": {}, "tweets": [], "commitments": {},
+    return {"version": 1, "resets": {}, "reset_candidates": {}, "tweets": [], "commitments": {},
             "last_a": None, "local": {}, "events": [], "landed": [],
             "last_precheck_decision": None}
+
+
+def _checked_state(state):
+    """Fill missing keys and raise ValueError unless every field has the saved shape."""
+    if not isinstance(state, dict) or state.get("version") != 1:
+        raise ValueError("unsupported state format")
+    for key, default in default_state().items():
+        state.setdefault(key, default)
+    for key, container, item_type in (
+            ("resets", dict, str), ("reset_candidates", dict, dict), ("commitments", dict, dict),
+            ("tweets", list, str), ("events", list, dict), ("landed", list, str)):
+        value = state[key]
+        if not isinstance(value, container):
+            raise ValueError("invalid state field " + key)
+        if not all(isinstance(item, item_type) for item in (value.values() if container is dict else value)):
+            raise ValueError("invalid state item in " + key)
+    # "local" is one record: an "observed" string next to the "5h" and "7d" objects.
+    local = state["local"]
+    if not isinstance(local, dict) or not all(isinstance(local.get(key, {}), dict) for key in ("5h", "7d")):
+        raise ValueError("invalid state field local")
+    return state
 
 
 def load_state(path):
@@ -518,21 +636,7 @@ def load_state(path):
         return default_state(), True
     try:
         with open(path, "r", encoding="utf-8") as stream:
-            state = json.load(stream)
-        if not isinstance(state, dict) or state.get("version") != 1:
-            raise ValueError("unsupported state format")
-        for key, default in default_state().items():
-            state.setdefault(key, default)
-        if (not isinstance(state["resets"], dict) or not isinstance(state["tweets"], list) or
-                not all(isinstance(item, str) for item in state["tweets"]) or
-                not isinstance(state["commitments"], dict) or
-                not all(isinstance(item, dict) for item in state["commitments"].values()) or
-                not isinstance(state["local"], dict) or
-                not all(isinstance(item, dict) for item in state["local"].values()) or
-                not isinstance(state["events"], list) or not all(isinstance(item, dict) for item in state["events"]) or
-                not isinstance(state["landed"], list) or not all(isinstance(item, str) for item in state["landed"])):
-            raise ValueError("invalid state fields")
-        return state, False
+            return _checked_state(json.load(stream)), False
     except (OSError, ValueError, TypeError):
         aside = path + ".corrupt-" + str(int(time.time()))
         os.replace(path, aside)
@@ -542,21 +646,7 @@ def load_state(path):
 def read_state_readonly(path):
     try:
         with open(path, "r", encoding="utf-8") as stream:
-            state = json.load(stream)
-        if not isinstance(state, dict) or state.get("version") != 1:
-            return default_state()
-        for key, value in default_state().items():
-            state.setdefault(key, value)
-        if (not isinstance(state["resets"], dict) or not isinstance(state["tweets"], list) or
-                not all(isinstance(item, str) for item in state["tweets"]) or
-                not isinstance(state["commitments"], dict) or
-                not all(isinstance(item, dict) for item in state["commitments"].values()) or
-                not isinstance(state["local"], dict) or
-                not all(isinstance(item, dict) for item in state["local"].values()) or
-                not isinstance(state["events"], list) or not all(isinstance(item, dict) for item in state["events"]) or
-                not isinstance(state["landed"], list) or not all(isinstance(item, str) for item in state["landed"])):
-            return default_state()
-        return state
+            return _checked_state(json.load(stream))
     except (OSError, ValueError, TypeError):
         return default_state()
 
@@ -578,71 +668,173 @@ def _find_commitment(state, target, tweet_id):
     return _commitment_key(target)
 
 
-def _local_landing(quota, previous, now):
-    if not quota:
+def _local_record(value):
+    if not isinstance(value, dict):
         return None
-    current = quota.get("5h")
-    old = previous.get("5h")
-    if not current or not old:
-        return None
-    old_reset = parse_time(old.get("resets_at"))
-    old_used = old.get("used_percent")
-    used = current.get("used_percent")
-    if (old_reset and old_reset > now and isinstance(old_used, (int, float))
-            and isinstance(used, (int, float)) and old_used - used >= 20):
-        return {"time": current.get("observed") or now, "source": "local"}
+    observed = parse_time(value.get("observed"))
+    if observed and isinstance(value.get("5h"), dict) and isinstance(value.get("7d"), dict):
+        return {
+            "observed": observed,
+            "5h": {"used_percent": value["5h"].get("used_percent"),
+                   "resets_at": parse_time(value["5h"].get("resets_at"))},
+            "7d": {"used_percent": value["7d"].get("used_percent"),
+                   "resets_at": parse_time(value["7d"].get("resets_at"))},
+        }
+    # Migrate the previous state layout only when both limits came from one record.
+    old5, old7 = value.get("5h"), value.get("7d")
+    if isinstance(old5, dict) and isinstance(old7, dict):
+        observed5, observed7 = parse_time(old5.get("observed")), parse_time(old7.get("observed"))
+        if observed5 and observed5 == observed7:
+            return {
+                "observed": observed5,
+                "5h": {"used_percent": old5.get("used_percent"), "resets_at": parse_time(old5.get("resets_at"))},
+                "7d": {"used_percent": old7.get("used_percent"), "resets_at": parse_time(old7.get("resets_at"))},
+            }
     return None
+
+
+def _serialize_local_record(record):
+    return {
+        "observed": iso(record["observed"]),
+        "5h": {"used_percent": record["5h"]["used_percent"], "resets_at": iso(record["5h"]["resets_at"])},
+        "7d": {"used_percent": record["7d"]["used_percent"], "resets_at": iso(record["7d"]["resets_at"])},
+    }
+
+
+def _preferred_local_record(quota, state):
+    current = _local_record(quota)
+    stored = _local_record(state.get("local"))
+    if current and (stored is None or current["observed"] > stored["observed"]):
+        return current
+    return stored
+
+
+def _local_landing(quota, previous, now=None):
+    current = _local_record(quota)
+    old = _local_record(previous)
+    if not current or not old or current["observed"] <= old["observed"]:
+        return None
+    for label, threshold in (("5h", 20), ("7d", 5)):
+        old_row, new_row = old[label], current[label]
+        old_reset = old_row.get("resets_at")
+        old_used, used = old_row.get("used_percent"), new_row.get("used_percent")
+        if (old_reset and current["observed"] < old_reset and isinstance(old_used, (int, float)) and
+                isinstance(used, (int, float)) and old_used - used >= threshold):
+            return {"time": current["observed"], "since": old["observed"], "source": "local", "window": label}
+    return None
+
+
+def _landed_spans(state):
+    """Fired landings as (earliest, latest); local evidence only bounds the time from both sides."""
+    spans = []
+    for value in state.get("landed", []):
+        stamp = parse_time(value[6:] if value.startswith("reset:") else value)
+        if stamp:
+            spans.append((stamp, stamp))
+    for event in state.get("events", []):
+        if event.get("tier") == "C":
+            stamp = parse_time(event.get("target"))
+            if stamp:
+                spans.append((parse_time(event.get("since")) or stamp, stamp))
+    return spans
+
+
+def _same_landing(left, right):
+    slack = dt.timedelta(hours=3)
+    return left[0] <= right[1] + slack and right[0] <= left[1] + slack
 
 
 def _candidate_events(parsed, state, now, cold, local_quota):
     events = []
     new_commitments = set()
+    scheduled_tweet_ids = set()
+    for candidate in parsed["targets"]:
+        target = candidate.get("target")
+        score = candidate.get("score")
+        qualifies = candidate.get("mode") == "announced" or (
+            isinstance(score, (int, float)) and score >= 70)
+        if qualifies and target and now < target <= now + dt.timedelta(hours=36) and candidate.get("tweet_id"):
+            scheduled_tweet_ids.add(str(candidate["tweet_id"]))
+    # A commitment that already fired as S must not come back as undated once its window is gone.
+    scheduled_tweet_ids.update(str(item["tweet_id"]) for item in state["commitments"].values()
+                               if item.get("tweet_id"))
     for candidate in parsed["targets"]:
         target = candidate["target"]
         score = candidate.get("score")
         qualifies = candidate.get("mode") == "announced" or (
             isinstance(score, (int, float)) and score >= 70)
-        if qualifies and now < target <= now + dt.timedelta(hours=36):
-            key = _find_commitment(state, target, candidate.get("tweet_id"))
+        tweet_id = str(candidate.get("tweet_id") or "")
+        if qualifies and target and now < target <= now + dt.timedelta(hours=36):
+            key = _find_commitment(state, target, tweet_id)
             commitment = state["commitments"].get(key, {})
             reminder = target - now < dt.timedelta(hours=3)
             if not commitment.get("fired") and key not in new_commitments:
                 events.append({"tier": "S", "key": key, "reason": "scheduled reset",
-                               "target": target, "tweet_id": candidate.get("tweet_id"),
+                               "target": target, "tweet_id": tweet_id,
                                "initial_reminder": reminder})
                 new_commitments.add(key)
             elif (commitment.get("fired") and reminder and not commitment.get("reminder")
                   and key + ":reminder" not in new_commitments):
                 events.append({"tier": "S", "key": key + ":reminder", "reason": "reset under 3 hours",
-                               "target": target, "tweet_id": candidate.get("tweet_id")})
+                               "target": target, "tweet_id": tweet_id})
                 new_commitments.add(key + ":reminder")
+        elif (qualifies and not target and tweet_id and tweet_id not in scheduled_tweet_ids and
+              "tweet:" + tweet_id not in new_commitments):
+            events.append({"tier": "A", "key": "tweet:" + tweet_id,
+                           "reason": "undated commitment", "tweet_id": tweet_id})
+            new_commitments.add("tweet:" + tweet_id)
 
     resets = parsed.get("resets") or {}
-    new_resets = []
-    for family, when in resets.items():
-        previous = parse_time((state.get("resets") or {}).get(family))
-        if when and previous and when > previous:
-            new_resets.append((family, when))
-    local = _local_landing(local_quota, state.get("local") or {}, now)
-    landed_time = None
-    if local:
-        landed_time = local["time"]
+    reset_candidates = state.setdefault("reset_candidates", {})
+    if cold:
+        state["resets"] = {family: iso(when) for family, when in resets.items() if when}
+        reset_candidates.clear()
     else:
-        for i, (_, left) in enumerate(new_resets):
-            for _, right in new_resets[i + 1:]:
-                if abs((left - right).total_seconds()) <= 3 * 3600:
-                    landed_time = max(left, right)
-                    break
-            if landed_time:
-                break
-    if landed_time:
-        key = "reset:" + iso(landed_time)
-        seen = set(state.get("landed", []))
-        event_id = "c:" + re.sub(r"[^a-zA-Z0-9:_-]", "-", key)[:100]
-        pending = any(item.get("id") == event_id and not item.get("ack_at") for item in state["events"])
-        if key not in seen or pending:
-            events.append({"tier": "C", "key": key, "reason": "reset landing confirmed",
-                           "target": landed_time})
+        for family, entry in list(reset_candidates.items()):
+            moved_at = parse_time(entry.get("moved_at"))
+            if moved_at is None or now - moved_at > dt.timedelta(hours=12) or moved_at > now:
+                reset_candidates.pop(family, None)
+        for family, when in resets.items():
+            if not when:
+                continue
+            previous = parse_time((state.get("resets") or {}).get(family))
+            if previous is None:
+                state.setdefault("resets", {})[family] = iso(when)
+            elif when > previous:
+                state["resets"][family] = iso(when)
+                reset_candidates[family] = {"time": iso(when), "moved_at": iso(now)}
+
+    local_current = _local_record(local_quota)
+    local_previous = _local_record(state.get("local"))
+    if local_current and (local_previous is None or local_current["observed"] > local_previous["observed"]):
+        local_landing = _local_landing(local_current, local_previous)
+        if local_landing:
+            # Stored, because the evidence is seen only once and an S event may win this run.
+            reset_candidates["E"] = {"time": iso(local_landing["time"]), "since": iso(local_landing["since"]),
+                                     "moved_at": iso(now)}
+
+    possible_landings = []
+    candidate_rows = []
+    for family, entry in reset_candidates.items():
+        timestamp = parse_time(entry.get("time"))
+        moved_at = parse_time(entry.get("moved_at"))
+        if not timestamp or not moved_at or now - moved_at > dt.timedelta(hours=12):
+            continue
+        if family == "E":
+            possible_landings.append((parse_time(entry.get("since")) or timestamp, timestamp))
+        else:
+            candidate_rows.append((family, timestamp))
+    for index, (family, left) in enumerate(candidate_rows):
+        for other_family, right in candidate_rows[index + 1:]:
+            if family != other_family and abs((left - right).total_seconds()) <= 3 * 3600:
+                possible_landings.append((max(left, right), max(left, right)))
+    known_landings = _landed_spans(state)
+    for span in possible_landings:
+        if any(_same_landing(span, known) for known in known_landings):
+            continue
+        known_landings.append(span)
+        events.append({"tier": "C", "key": "reset:" + iso(span[1]), "reason": "reset landing confirmed",
+                       "target": span[1], "since": span[0]})
 
     probabilities = [item for item in parsed.get("families", {}).values()
                      if item.get("p24") is not None or item.get("p48") is not None]
@@ -663,28 +855,24 @@ def _candidate_events(parsed, state, now, cold, local_quota):
     tease = parsed.get("tease", False)
     last_a = parse_time(state.get("last_a"))
     cooldown_ok = not last_a or now - last_a >= dt.timedelta(hours=5)
+    a_keys = set(event["key"] for event in events if event["tier"] == "A")
     if (probability_trigger or tease or new_tweets) and (cooldown_ok or new_tweets):
-        events.append({"tier": "A", "key": "tweet:" + new_tweets[0]["id"] if new_tweets else
-                       "period:" + str(int(now.timestamp()) // (5 * 3600)),
-                       "reason": "fresh reset talk" if new_tweets else
-                       "high forecast probability" if probability_trigger else "active tease"})
+        tweet_key = "tweet:" + new_tweets[0]["id"] if new_tweets else None
+        if tweet_key and tweet_key in a_keys:
+            new_tweets = []
+        if not tweet_key or tweet_key not in a_keys:
+            event_key = tweet_key or "period:" + str(int(now.timestamp()) // (5 * 3600))
+            events.append({"tier": "A", "key": event_key,
+                           "reason": "fresh reset talk" if new_tweets else
+                           "high forecast probability" if probability_trigger else "active tease"})
     b_signal = next((signal for signal in parsed.get("signals", [])
                      if signal.get("kind") in ("incident", "model_news")), None)
     if b_signal:
         events.append({"tier": "B", "key": "b:" + b_signal["kind"] + ":" + b_signal.get("text", "")[:80],
                        "reason": "leading signal"})
-    if cold:
-        state["resets"] = {family: iso(when) for family, when in resets.items()}
-    else:
-        for family, when in resets.items():
-            previous = parse_time((state.get("resets") or {}).get(family))
-            if previous is None or when > previous:
-                state.setdefault("resets", {})[family] = iso(when)
     state["tweets"] = sorted(set(state.get("tweets", []) + [t["id"] for t in parsed.get("tweets", [])]))[-250:]
-    if local_quota:
-        state["local"] = {key: {"used_percent": item["used_percent"], "resets_at": iso(item["resets_at"]),
-                                "observed": iso(item["observed"])}
-                          for key, item in local_quota.items()}
+    if local_current and (local_previous is None or local_current["observed"] > local_previous["observed"]):
+        state["local"] = _serialize_local_record(local_current)
     state["events"] = state["events"][-100:]
     state["landed"] = state.get("landed", [])[-100:]
     state["commitments"] = dict(list(state["commitments"].items())[-100:])
@@ -698,9 +886,19 @@ def _event_id(event):
 def choose_event(events, state, now):
     rank = {"S": 0, "C": 1, "A": 2, "B": 3}
     pending = []
+    dated_tweets = set(item.get("tweet_id") for item in state["commitments"].values() if item.get("tweet_id"))
     for previous in state["events"]:
+        if previous.get("reason") == "undated commitment" and previous.get("tweet_id") in dated_tweets:
+            continue  # superseded: the same commitment has since fired as S
         if previous.get("ack_at") or previous.get("attempts", 1) >= 3:
             continue
+        first_fired = parse_time(previous.get("first_fired_at") or previous.get("fired_at"))
+        if not first_fired or now - first_fired > dt.timedelta(hours=6):
+            continue
+        if previous.get("tier") == "S":
+            target = parse_time(previous.get("target"))
+            if target and target <= now:
+                continue
         fired_at = parse_time(previous.get("fired_at"))
         if fired_at and now - fired_at >= dt.timedelta(minutes=45):
             pending.append(previous)
@@ -718,6 +916,13 @@ def choose_event(events, state, now):
         if previous:
             if previous.get("ack_at"):
                 continue
+            first_fired = parse_time(previous.get("first_fired_at") or previous.get("fired_at"))
+            if not first_fired or now - first_fired > dt.timedelta(hours=6):
+                continue
+            if previous.get("tier") == "S":
+                target = parse_time(previous.get("target"))
+                if target and target <= now:
+                    continue
             fired_at = parse_time(previous.get("fired_at"))
             if fired_at and now - fired_at >= dt.timedelta(minutes=45) and previous.get("attempts", 1) < 3:
                 previous["attempts"] = previous.get("attempts", 1) + 1
@@ -728,7 +933,8 @@ def choose_event(events, state, now):
         for key, value in list(fired.items()):
             if isinstance(value, dt.datetime):
                 fired[key] = iso(value)
-        fired.update({"id": event_id, "fired_at": iso(now), "attempts": 1, "ack_at": None})
+        fired.update({"id": event_id, "fired_at": iso(now), "first_fired_at": iso(now),
+                      "attempts": 1, "ack_at": None})
         state["events"].append(fired)
         state["events"] = state["events"][-100:]
         if event["tier"] == "A":
@@ -747,30 +953,40 @@ def choose_event(events, state, now):
         elif event["tier"] == "C":
             state.setdefault("landed", []).append(event["key"])
             state["landed"] = state["landed"][-100:]
+            target = parse_time(event.get("target"))
+            span = (parse_time(event.get("since")) or target, target)
+            for family, candidate in list(state.get("reset_candidates", {}).items()):
+                moved = parse_time(candidate.get("time"))
+                if moved and target and _same_landing(
+                        span, (parse_time(candidate.get("since")) or moved, moved)):
+                    state["reset_candidates"].pop(family, None)
         return fired
     return None
 
 
 def _assessment(parsed, events, means, now):
     reasons = []
-    target_time = None
-    eligible = []
+    target_item = None
     for target in parsed["targets"]:
         when = target["target"]
         score = target.get("score")
         qualifies = target.get("mode") == "announced" or (
             isinstance(score, (int, float)) and score >= 70)
-        if qualifies and now < when <= now + dt.timedelta(hours=36):
-            eligible.append(target)
-    if eligible:
-        target_time = min(eligible, key=lambda row: row["target"])["target"]
+        if qualifies and when and now < when <= now + dt.timedelta(hours=36):
+            if target_item is None or when < target_item["target"]:
+                target_item = target
+    if target_item:
         reasons.append("scheduled reset")
-        if target_time - now < dt.timedelta(hours=3):
+        if target_item["target"] - now < dt.timedelta(hours=3):
             reasons.append("reset under 3 hours")
-        return "S", reasons, target_time
+        return "S", reasons, target_item
     confirmed = next((event for event in events if event["tier"] == "C"), None)
     if confirmed:
         return "C", [confirmed["reason"]], confirmed.get("target")
+    undated = next((event for event in events if event["tier"] == "A" and
+                    event.get("reason") == "undated commitment"), None)
+    if undated:
+        return "A", [undated["reason"]], None
     probability_trigger = ((means["mean24"] is not None and means["mean24"] >= 40) or
                            (means["mean48"] is not None and means["mean48"] >= 65))
     fresh_tweet = any(tweet.get("keyword") and tweet.get("created") and
@@ -791,21 +1007,43 @@ def _assessment(parsed, events, means, now):
 
 def _safe_snapshot(parsed, statuses, state, event, means, quota, now, assessment):
     local_quota = {}
-    for key, item in (quota or {}).items():
-        local_quota[key] = {"used_percent": item.get("used_percent"),
-                            "resets_at_utc": iso(item.get("resets_at")),
-                            "age_seconds": max(0, int((now - item["observed"]).total_seconds()))}
+    record = _local_record(quota)
+    if record:
+        for key in ("5h", "7d"):
+            item = record[key]
+            local_quota[key] = {"used_percent": item.get("used_percent"),
+                                "resets_at_utc": iso(item.get("resets_at")),
+                                "age_seconds": max(0, int((now - record["observed"]).total_seconds()))}
     safe_signals = []
+    seen_signal_ids = set()
+    seen_signal_values = set()
     for signal in parsed["signals"]:
+        tweet_id = signal.get("tweet_id")
+        identity = ("tweet", tweet_id) if tweet_id else (
+            signal.get("kind"), signal.get("text"), signal.get("link"))
+        if tweet_id and tweet_id in seen_signal_ids or not tweet_id and identity in seen_signal_values:
+            continue
+        if tweet_id:
+            seen_signal_ids.add(tweet_id)
+        else:
+            seen_signal_values.add(identity)
         safe_signals.append({"kind": clean_text(signal.get("kind"), 40),
                              "quoted_source_text": clean_text(signal.get("text")),
                              "link": valid_link(signal.get("link"))})
     tier, reasons, target = assessment
     target_summary = None
     if target:
-        target_summary = {"utc": iso(target), "local": target.astimezone(BERLIN).isoformat(),
-                          "countdown_seconds": int((target - now).total_seconds())}
-    recent_resets = sorted(parsed.get("recent_resets", []), key=lambda row: row["time"], reverse=True)[:10]
+        if isinstance(target, dict):
+            target_value = target["target"]
+            target_kind, target_label = target.get("target_kind"), target.get("label")
+        else:
+            target_value, target_kind, target_label = target, None, None
+        target_summary = {"utc": iso(target_value), "local": target_value.astimezone(BERLIN).isoformat(),
+                          "countdown_seconds": int((target_value - now).total_seconds()),
+                          "target_kind": target_kind or None, "label": target_label or None}
+    # Several sources list the same reset with the same time; the later, tweet-based row wins.
+    unique_resets = {row["time"]: row for row in parsed.get("recent_resets", [])}
+    recent_resets = sorted(unique_resets.values(), key=lambda row: row["time"], reverse=True)[:10]
     reset_talks = sorted(parsed.get("reset_talks", []), key=lambda row: row["time"], reverse=True)[:10]
     latest_tweet = parsed.get("latest_tweet")
     safe_tweet = None
@@ -848,6 +1086,39 @@ def _safe_snapshot(parsed, statuses, state, event, means, quota, now, assessment
                     "at": clean_text(decision.get("at"), 40)}
     else:
         decision = None
+    ordered_links = []
+    link_ids = set()
+    links_seen = set()
+    eligible_targets = [item for item in parsed["targets"] if item.get("target") and
+                        now < item["target"] <= now + dt.timedelta(hours=36) and
+                        (item.get("mode") == "announced" or
+                         isinstance(item.get("score"), (int, float)) and item["score"] >= 70)]
+    if eligible_targets:
+        scheduled = min(eligible_targets, key=lambda item: item["target"])
+        if scheduled.get("tweet_id") and scheduled.get("link"):
+            ordered_links.append({"tweet_id": scheduled["tweet_id"], "link": scheduled["link"]})
+    latest = parsed.get("latest_tweet")
+    if latest and latest.get("url"):
+        ordered_links.append({"tweet_id": latest.get("id"), "link": latest["url"]})
+    ordered_links.extend(parsed.get("link_items", []))
+    links = []
+    for item in ordered_links:
+        if len(links) >= 40:
+            break
+        link, tweet_id = valid_link(item.get("link")), item.get("tweet_id")
+        if not link or link in links_seen or (tweet_id and tweet_id in link_ids):
+            continue
+        links.append(link)
+        links_seen.add(link)
+        if tweet_id:
+            link_ids.add(tweet_id)
+    links_seen.update(item.get("link") for item in ordered_links)  # includes rejected duplicates
+    for link in parsed["links"]:
+        if len(links) >= 40:
+            break
+        if valid_link(link) and link not in links_seen:
+            links.append(link)
+            links_seen.add(link)
     forecast_values = {name: parsed.get(name) for name in ("gemini", "antigravity", "claude")}
     return {
         "schema_version": 1, "generated_at": iso(now), "tier": tier,
@@ -859,8 +1130,7 @@ def _safe_snapshot(parsed, statuses, state, event, means, quota, now, assessment
                           "claude": parsed.get("claude")},
         "whenreset_forecasts": forecast_values,
         "local_quota": local_quota, "sources": statuses,
-        "signals": safe_signals[:30], "links": sorted(set(
-            valid_link(x) for x in parsed["links"] if valid_link(x))),
+        "signals": safe_signals[:30], "links": links,
         "latest_thsottiaux_tweet": safe_tweet, "recent_resets": safe_resets,
         "reset_talks": safe_talks,
         "last_precheck_decision": decision,
@@ -877,27 +1147,34 @@ def _summary(snapshot):
         reason_names = {"scheduled reset": "重置已预定或公告", "reset under 3 hours": "重置将在 3 小时内",
                         "reset landing confirmed": "重置已确认到账", "high forecast probability": "预测概率较高",
                         "fresh reset talk": "出现新的重置讨论", "active tease": "出现有效预告",
-                        "leading signal": "领先信号（仅供参考）"}
+                        "undated commitment": "公告尚无目标时间", "leading signal": "领先信号（仅供参考）"}
         parts.append("原因：" + "、".join(reason_names.get(reason, reason) for reason in snapshot["reasons"]))
     if snapshot["target_time"]:
         target = snapshot["target_time"]
         secs = target["countdown_seconds"]
-        parts.append("倒计时：{}小时{}分（UTC {} / 柏林 {}）".format(
-            secs // 3600, secs % 3600 // 60, target["utc"], target["local"]))
+        latest_prefix = "最晚" if target.get("target_kind") == "deadline" else "目标"
+        parts.append("{}：{}小时{}分（UTC {} / 柏林 {}）{}".format(
+            latest_prefix, secs // 3600, secs % 3600 // 60,
+            target["utc"], target["local"], target.get("label") or ""))
     probs = snapshot["probabilities"]
+    def show_probability(value):
+        return "{:.1f}%".format(value) if isinstance(value, (int, float)) and math.isfinite(value) else "暂无"
     family_parts = []
     for family, values in probs["families"].items():
-        family_parts.append("{} 24h={} 48h={}".format(family, values.get("p24"), values.get("p48")))
+        family_parts.append("{} 24h={} 48h={}".format(
+            family, show_probability(values.get("p24")), show_probability(values.get("p48"))))
     parts.append("概率：" + ("；".join(family_parts) if family_parts else "暂无"))
-    for key in ("gemini", "antigravity"):
+    for key in ("gemini", "antigravity", "claude"):
         value = probs.get(key)
-        if value:
-            parts.append("{} 24h={} 48h={}".format(key, value.get("p24"), value.get("p48")))
+        if isinstance(value, dict):
+            parts.append("{} 24h={} 48h={}".format(
+                key, show_probability(value.get("p24")), show_probability(value.get("p48"))))
     for key in ("5h", "7d"):
         value = snapshot["local_quota"].get(key)
         if value:
-            parts.append("本地{}额度 {:.0f}%（数据年龄 {} 分）".format(
-                key, value["used_percent"], value["age_seconds"] // 60))
+            reset_time = value.get("resets_at_utc") or "暂无"
+            parts.append("本地{} 已用 {:.0f}%（重置时间 {}；数据年龄 {} 分）".format(
+                key, value["used_percent"], reset_time, value["age_seconds"] // 60))
     source_states = ["{}:{}".format(name, "正常" if item["status"] == "ok"
                                      else "异常(" + item.get("reason", "degraded") + ")")
                      for name, item in snapshot["sources"].items()]
@@ -937,6 +1214,7 @@ def run(args):
         statuses["local"] = {"status": "degraded", "family": "E", "reason": local_error}
     else:
         statuses["local"] = {"status": "ok", "family": "E"}
+    web_down = not any(item["status"] == "ok" for name, item in statuses.items() if name != "local")
     all_down = not any(item["status"] == "ok" for item in statuses.values())
     state_dir = os.path.expanduser(args.state_dir)
     state_path = os.path.join(state_dir, "state.json")
@@ -954,20 +1232,25 @@ def run(args):
                 "event_id": event.get("id") if event else None,
                 "at": iso(now),
             }
-            latest = _safe_snapshot(parsed, statuses, state, event, means, quota, now, assessment)
+            snapshot_quota = _preferred_local_record(quota, state)
+            latest = _safe_snapshot(parsed, statuses, state, event, means, snapshot_quota, now, assessment)
             atomic_json(os.path.join(state_dir, "latest.json"), latest)
             if event:
                 atomic_json(os.path.join(state_dir, "snapshot.json"), latest)
-            atomic_json(state_path, state)
+            if not (cold and web_down):  # an empty baseline would make old tweets look new next time
+                atomic_json(state_path, state)
         if all_down:
             print("tibo-forecast: all sources degraded", file=sys.stderr)
             return 1
+        if web_down:
+            print("tibo-forecast: all web sources degraded", file=sys.stderr)
         return 0 if event else 1
 
-    state = read_state_readonly(state_path) if args.json else default_state()
+    state = read_state_readonly(state_path) if args.json or args.summary else default_state()
     events, means = _candidate_events(parsed, state, now, not bool(state.get("resets")), quota)
     assessment = _assessment(parsed, events, means, now)
-    snapshot = _safe_snapshot(parsed, statuses, state, None, means, quota, now, assessment)
+    snapshot_quota = _preferred_local_record(quota, state)
+    snapshot = _safe_snapshot(parsed, statuses, state, None, means, snapshot_quota, now, assessment)
     if args.json:
         print(json.dumps(snapshot, ensure_ascii=False, indent=2))
     else:
