@@ -41,7 +41,7 @@ export function activateWith(orca: OrcaWorkerApi, io: EngineIo): void {
       return '已打开 Codex 重置预测'
     } catch (reason) {
       orca.log('open failed: ' + String(reason).slice(0, 300))
-      return '无法打开面板：需要 Orca 桌面窗口，也可以从右侧栏的仪表图标打开'
+      return '无法打开面板：需要 Orca 桌面窗口，也可以从右侧栏的日历图标打开'
     }
   })
   const tick = () => void service.get().then(showStatus)

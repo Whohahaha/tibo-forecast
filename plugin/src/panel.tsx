@@ -264,7 +264,7 @@ export default function Panel() {
     return current.refreshing ? (
       <Skeleton shape="block" lines={4} label="正在读取预测" />
     ) : (
-      <EmptyState title="暂无预测数据" description={error ?? '引擎还没有产生快照'} icon="zap">
+      <EmptyState title="暂无预测数据" description={error ?? '引擎还没有产生快照'} icon="calendar">
         <Button onPress={refresh}>重试</Button>
       </EmptyState>
     )
